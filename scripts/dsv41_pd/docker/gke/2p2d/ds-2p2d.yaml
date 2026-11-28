@@ -1,0 +1,179 @@
+# DeepSeek-V4.1-Flash 2P2D on GKE zzl-tpu-gke, all on the Spot v7x4 pool (four 2x2x1 nodes), behind the
+# DP-rank-aware llm-d router (release llmd2, router-values-2p2d.yaml). Same image and flags as ../dsv41-pd-gke.yaml.
+#
+# StatefulSets, so names are stable across Spot preemptions (ds2p2d-p-0/1, ds2p2d-d-0/1): each pod's Raiden identity
+# (engine id / job name / KV namespace = pod name) and its compile cache stay the same when it is re-created on a
+# replacement node. One pod per node (required anti-affinity across all four).
+#
+# Per pod (unlike the 1P1D, where these were added to running pods as ephemeral containers):
+#   P: prefill (vLLM :8100) + p-shim (dp_rank_shim.py --reuse-prompt-ids on 8110-8117)
+#   D: decode (vLLM :8300; GKE's otelsvc holds 127.0.0.1:8200-8203) + d-shim (--decode-router on 8310-8317)
+#      + llm-d sidecar (data-parallel mode on 8110-8117 -> 8310-8317)
+# The shim comes from ConfigMap ds2p2d-shim (deploy_2p2d.sh creates it from ../llmd/dp_rank_shim.py).
+# Compile caches on NFS, one directory per role shared by its two pods (same config, so read-mostly).
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ds2p2d-p, namespace: default}
+spec:
+  clusterIP: None
+  selector: {app: ds2p2d, role: prefill}
+  ports: [{name: http, port: 8100}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ds2p2d-d, namespace: default}
+spec:
+  clusterIP: None
+  selector: {app: ds2p2d, role: decode}
+  ports: [{name: http, port: 8300}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: ds2p2d-p, namespace: default}
+spec:
+  serviceName: ds2p2d-p
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: ds2p2d, role: prefill}
+  template:
+    metadata:
+      labels: {app: ds2p2d, role: prefill, llm-d.ai/guide: dsv41-2p2d, llm-d.ai/role: prefill}
+    spec:
+      hostNetwork: true
+      hostIPC: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 60
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: cloud.google.com/gke-nodepool, operator: In, values: [v7x4]}
+                  - {key: cloud.google.com/gke-tpu-accelerator, operator: In, values: [tpu7x]}
+                  - {key: cloud.google.com/gke-tpu-topology, operator: In, values: ["2x2x1"]}
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {app: ds2p2d}}
+              topologyKey: kubernetes.io/hostname
+      tolerations:
+        - {key: google.com/tpu, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: prefill
+          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
+          args: ["prefill"]
+          securityContext: {privileged: true}
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - {name: TPU_RAIDEN_ENGINE_ID, value: "$(POD_NAME)"}
+            - {name: TPU_RAIDEN_JOB_NAME, value: "$(POD_NAME)"}
+            - {name: TPU_KV_TRANSFER_NAMESPACE, value: "$(POD_NAME)"}
+            - {name: VLLM_CACHE_ROOT, value: /cache/vllm}
+            - {name: TMPDIR, value: /tmp/dsv41-tmp}
+          resources:
+            limits: {google.com/tpu: "4"}
+            requests: {google.com/tpu: "4"}
+          readinessProbe:
+            httpGet: {path: /health, port: 8100}
+            periodSeconds: 15
+          volumeMounts:
+            - {name: cache, mountPath: /cache}
+        - name: p-shim
+          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
+          # Loop + extra args from the ConfigMap (key p_extra_args, e.g. "--p-balance 16"): change the key, wait ~1 min
+          # for the volume to update, then `kubectl exec <pod> -c p-shim -- pkill -f dp_rank_shim` restarts only the shim.
+          command: ["bash", "-c"]
+          args:
+            - >-
+              while true; do python3 /shim/dp_rank_shim.py --upstream http://127.0.0.1:8100 --base-port 8110 --ranks 8
+              --reuse-prompt-ids $(cat /shim/p_extra_args 2>/dev/null); sleep 2; done
+          readinessProbe:
+            tcpSocket: {port: 8113}
+            periodSeconds: 15
+          volumeMounts:
+            - {name: shim, mountPath: /shim}
+      volumes:
+        - name: cache
+          nfs: {server: 10.128.0.30, path: /zzlfs/temu/gke-dsv41-cache/2p2d-p}
+        - name: shim
+          configMap: {name: ds2p2d-shim}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: ds2p2d-d, namespace: default}
+spec:
+  serviceName: ds2p2d-d
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: ds2p2d, role: decode}
+  template:
+    metadata:
+      labels: {app: ds2p2d, role: decode, llm-d.ai/guide: dsv41-2p2d, llm-d.ai/role: decode}
+    spec:
+      hostNetwork: true
+      hostIPC: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 60
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: cloud.google.com/gke-nodepool, operator: In, values: [v7x4]}
+                  - {key: cloud.google.com/gke-tpu-accelerator, operator: In, values: [tpu7x]}
+                  - {key: cloud.google.com/gke-tpu-topology, operator: In, values: ["2x2x1"]}
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {app: ds2p2d}}
+              topologyKey: kubernetes.io/hostname
+      tolerations:
+        - {key: google.com/tpu, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: decode
+          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
+          args: ["decode"]
+          securityContext: {privileged: true}
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - {name: TPU_RAIDEN_ENGINE_ID, value: "$(POD_NAME)"}
+            - {name: TPU_RAIDEN_JOB_NAME, value: "$(POD_NAME)"}
+            - {name: TPU_KV_TRANSFER_NAMESPACE, value: "$(POD_NAME)"}
+            - {name: EXTRA_ARGS, value: "--port 8300"}
+            - {name: VLLM_CACHE_ROOT, value: /cache}
+            - {name: TMPDIR, value: /tmp/dsv41-tmp}
+          resources:
+            limits: {google.com/tpu: "4"}
+            requests: {google.com/tpu: "4"}
+          readinessProbe:
+            httpGet: {path: /health, port: 8300}
+            periodSeconds: 15
+          volumeMounts:
+            - {name: cache, mountPath: /cache}
+        - name: d-shim
+          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
+          command: ["python3", "/shim/dp_rank_shim.py"]
+          args: ["--upstream", "http://127.0.0.1:8300", "--base-port", "8310", "--ranks", "8", "--decode-router"]
+          readinessProbe:
+            tcpSocket: {port: 8313}
+            periodSeconds: 15
+          volumeMounts:
+            - {name: shim, mountPath: /shim}
+        - name: sidecar
+          image: ghcr.io/llm-d/llm-d-router-disagg-sidecar:v1.0.0
+          args: ["--port=8110", "--model-server-port=8310", "--data-parallel-size=8", "--kv-connector=nixlv2",
+                 "--secure-serving=false", "--zap-log-level=1"]
+          env:
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          readinessProbe:
+            tcpSocket: {port: 8113}
+            periodSeconds: 15
+      volumes:
+        - name: cache
+          nfs: {server: 10.128.0.30, path: /zzlfs/temu/gke-dsv41-cache/2p2d-d}
+        - name: shim
+          configMap: {name: ds2p2d-shim}

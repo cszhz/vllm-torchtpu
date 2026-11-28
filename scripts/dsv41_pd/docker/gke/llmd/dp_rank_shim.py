@@ -20,6 +20,18 @@ With it the shim picks the D rank itself for every completion request and overri
 passes through this one process, so its in-flight counts are exact. Same block hashing as the toy proxy
 (_PrefixRouter._text, 2048-char blake2b chain), same LRU size per rank (PROXY_DECODE_RANK_TOKENS 8874043), slack 2.
 
+--p-balance CAP (on P): late rank binding for requests without a cached prefix. vLLM queues a request on the rank it
+was sent to; under a burst (AgentX warmup: ~1000 cache-busted first turns of up to 875k tokens within 10 s) the router
+spreads them by count/tokens, prefill time grows faster than the prompt, and the burst ends only when the unluckiest
+rank drains its queue while the others idle (c512 1P1D: 15 min, one rank still 7 deep when the rest were empty; c1024
+2P1D: 20 min, one rank holding the tail). The shim keeps its own view of which rank holds which prefix (the toy's block
+hashes, recorded at dispatch) and counts in-flight requests per rank:
+  - the port's rank has >= 50% of the prompt cached, or no rank has: keep the port's rank while it runs < CAP;
+  - another rank has >= 50% cached (the request's earlier turns were moved there): send it there;
+  - nothing cached anywhere and the port's rank is full: the idlest rank under CAP, or wait in a FIFO in the shim until
+    any rank drops under CAP. Requests with a cached prefix never wait in the shim.
+CAP = P's --max-num-seqs (16), so a rank's running set stays full and its waiting queue holds only cached requests.
+
 Packed ids: P's ids cross the Go sidecar, which runs encoding/json over every response and request it relays; a JSON
 array of ~10^5 integers is its slowest input (the llm-d path's TTFT gap to the toy proxy grew with request size: +0.04 s
 at p25, +0.19 s at p90). The P shim therefore hands them over as kv_transfer_params["prompt_token_ids_b64"] (int32
@@ -39,6 +51,7 @@ import collections
 import hashlib
 import re
 import sys
+import time
 import traceback
 
 import aiohttp
@@ -56,7 +69,8 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
        "transfer-encoding", "upgrade", "host", "content-length", "content-encoding"}
 ENGINE = re.compile(r'engine="(\d+)"')
 RETRYABLE = (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError, aiohttp.ClientConnectorError)
-STATS = {"requests": 0, "retries": 0, "errors": 0, "ids_reused": 0, "d_routed": 0, "d_moved": 0}
+STATS = {"requests": 0, "retries": 0, "errors": 0, "ids_reused": 0, "d_routed": 0, "d_moved": 0,
+         "p_moved": 0, "p_queued": 0, "p_rehomed": 0, "metrics_errors": 0}
 
 
 class DecodeRouter:
@@ -132,14 +146,123 @@ class DecodeRouter:
         self.active[rank] = max(0, self.active[rank] - 1)
 
 
+class PrefillBalancer(DecodeRouter):
+    """--p-balance: late binding of uncached P requests (see module docstring). Same hashing / LRU as DecodeRouter."""
+    MIN_FRAC = 0.5
+
+    def __init__(self, dp: int, cap: int, rank_tokens: int):
+        super().__init__(dp, rank_tokens)
+        self.cap, self.inflight, self.waiters = cap, [0] * dp, collections.deque()
+
+    def _match(self, r: int, hashes) -> int:
+        cache, n = self.caches[r], 0
+        for h in hashes:
+            if h not in cache:
+                break
+            n += 1
+        return n
+
+    def _take(self, r: int, hashes) -> int:
+        cache = self.caches[r]
+        for h in hashes or ():
+            cache[h] = None
+            cache.move_to_end(h)
+        while len(cache) > self.capacity:
+            cache.popitem(last=False)
+        self.inflight[r] += 1
+        return r
+
+    async def acquire(self, port_rank: int, hashes) -> int:
+        n = len(hashes) if hashes else 0
+        if n:
+            m = [self._match(r, hashes) for r in range(self.dp)]
+            if m[port_rank] >= self.MIN_FRAC * n:
+                return self._take(port_rank, hashes)
+            home = max(range(self.dp), key=lambda r: (m[r], -self.inflight[r]))
+            if m[home] >= self.MIN_FRAC * n:
+                STATS["p_rehomed"] += 1
+                return self._take(home, hashes)
+        if self.inflight[port_rank] < self.cap:
+            return self._take(port_rank, hashes)
+        least = min(range(self.dp), key=lambda r: self.inflight[r])
+        if self.inflight[least] < self.cap:
+            STATS["p_moved"] += 1
+            return self._take(least, hashes)
+        fut = asyncio.get_running_loop().create_future()
+        entry = (fut, hashes)
+        self.waiters.append(entry)
+        STATS["p_queued"] += 1
+        try:
+            r = await fut
+        except asyncio.CancelledError:
+            if entry in self.waiters:
+                self.waiters.remove(entry)
+            elif fut.done() and not fut.cancelled():
+                self.release(fut.result())   # granted a rank just as the client went away
+            raise
+        if r != port_rank:
+            STATS["p_moved"] += 1
+        return r
+
+    def release(self, r: int) -> None:
+        self.inflight[r] = max(0, self.inflight[r] - 1)
+        while self.waiters:
+            least = min(range(self.dp), key=lambda x: self.inflight[x])
+            if self.inflight[least] >= self.cap:
+                return
+            fut, hashes = self.waiters.popleft()
+            if not fut.done():
+                fut.set_result(self._take(least, hashes))
+
+
+class MetricsCache:
+    """One upstream /metrics fetch at a time, shared by all ports, reused for TTL seconds, bounded by TIMEOUT.
+
+    The EPP scrapes every endpoint many times a second. Forwarding each scrape (the first version) let slow upstream
+    answers pile up without bound: the DP16 head's /metrics covers 16 engines and serves two hosts' shims, and after
+    12 h each D host held ~28k open connections to it, the whole ephemeral port range, so D requests failed with
+    "Cannot assign requested address" and the head's /metrics stopped answering.
+    """
+    TTL, TIMEOUT = 0.5, 5.0
+
+    def __init__(self, holder: dict, url: str):
+        self.holder, self.url = holder, url
+        self.text, self.at, self.inflight = None, 0.0, None
+
+    async def _fetch(self):
+        try:
+            async with self.holder["s"].get(self.url, timeout=aiohttp.ClientTimeout(total=self.TIMEOUT)) as r:
+                if r.status == 200:
+                    self.text, self.at = await r.text(), time.monotonic()
+                else:
+                    STATS["metrics_errors"] += 1
+        except Exception:
+            STATS["metrics_errors"] += 1
+        finally:
+            self.inflight = None
+
+    async def get(self):
+        if self.text is not None and time.monotonic() - self.at < self.TTL:
+            return self.text
+        if self.inflight is None:
+            self.inflight = asyncio.ensure_future(self._fetch())
+        await asyncio.shield(self.inflight)
+        # a failed refresh serves the last good copy for up to 30 s rather than nothing
+        if self.text is not None and time.monotonic() - self.at < 30:
+            return self.text
+        return None
+
+
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-def make_app(upstream: str, rank: int, holder: dict, reuse_ids: bool, drouter) -> web.Application:
+def make_app(upstream: str, rank: int, holder: dict, reuse_ids: bool, drouter, offset: int = 0,
+             pbal=None) -> web.Application:
     async def metrics(request: web.Request) -> web.Response:
-        async with holder["s"].get(upstream + "/metrics") as r:
-            text = await r.text()
+        text = await holder["metrics"].get()
+        if text is None:
+            return web.Response(status=503, text="dp_rank_shim: upstream /metrics unavailable\n")
         keep = [l for l in text.splitlines() if (m := ENGINE.search(l)) is None or int(m.group(1)) == rank]
         return web.Response(text="\n".join(keep) + "\n", content_type="text/plain")
 
@@ -164,14 +287,24 @@ def make_app(upstream: str, rank: int, holder: dict, reuse_ids: bool, drouter) -
                 hs = drouter.hashes(loads(body))
                 if hs is not None:
                     d_rank = drouter.assign(hs)
-                    headers["X-data-parallel-rank"] = str(d_rank)
+                    headers["X-data-parallel-rank"] = str(offset + d_rank)
             except Exception:
                 d_rank = None
+        p_rank = None
+        if pbal is not None and request.method == "POST" and body and request.path.endswith("completions"):
+            try:
+                hs = pbal.hashes(loads(body))
+            except Exception:
+                hs = None
+            p_rank = await pbal.acquire(rank - offset, hs)
+            headers["X-data-parallel-rank"] = str(offset + p_rank)
         try:
             return await forward(request, headers, body)
         finally:
             if d_rank is not None:
                 drouter.release(d_rank)
+            if p_rank is not None:
+                pbal.release(p_rank)
 
     async def forward(request, headers, body):
         rewrite = False
@@ -250,20 +383,29 @@ async def main() -> None:
     ap.add_argument("--decode-router", action="store_true", help="pick the D rank like the toy proxy (D side)")
     ap.add_argument("--decode-slack", type=int, default=2)
     ap.add_argument("--decode-rank-tokens", type=int, default=8874043)
+    ap.add_argument("--p-balance", type=int, default=0, metavar="CAP",
+                    help="P: late rank binding for uncached requests, CAP in-flight per rank (P's max-num-seqs); 0 = off")
+    ap.add_argument("--p-rank-tokens", type=int, default=8874043)
+    ap.add_argument("--rank-offset", type=int, default=0,
+                    help="first DP rank behind these ports (8 on the headless host of a two-host DP16 server)")
     a = ap.parse_args()
     # One router for all ports: it sees every D request, so its in-flight counts are exact.
     drouter = DecodeRouter(a.ranks, a.decode_rank_tokens, a.decode_slack) if a.decode_router else None
+    pbal = PrefillBalancer(a.ranks, a.p_balance, a.p_rank_tokens) if a.p_balance > 0 else None
     holder = {"s": aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=None, sock_connect=10),
         connector=aiohttp.TCPConnector(limit=0, keepalive_timeout=3))}
+    holder["metrics"] = MetricsCache(holder, a.upstream.rstrip("/") + "/metrics")
     for i in range(a.ranks):
-        runner = web.AppRunner(make_app(a.upstream.rstrip("/"), i, holder, a.reuse_prompt_ids, drouter),
+        runner = web.AppRunner(make_app(a.upstream.rstrip("/"), a.rank_offset + i, holder, a.reuse_prompt_ids, drouter,
+                                        a.rank_offset, pbal),
                                access_log=None, keepalive_timeout=120)
         await runner.setup()
         await web.TCPSite(runner, a.host, a.base_port + i).start()
     print(f"dp_rank_shim: ports {a.base_port}-{a.base_port + a.ranks - 1} -> {a.upstream} "
-          f"(X-data-parallel-rank{', reuse prompt ids' if a.reuse_prompt_ids else ''}"
-          f"{f', toy decode routing slack {a.decode_slack}' if drouter else ''})", flush=True)
+          f"(X-data-parallel-rank {a.rank_offset}-{a.rank_offset + a.ranks - 1}{', reuse prompt ids' if a.reuse_prompt_ids else ''}"
+          f"{f', toy decode routing slack {a.decode_slack}' if drouter else ''}"
+          f"{f', P late binding cap {a.p_balance}' if pbal else ''})", flush=True)
     asyncio.create_task(report())
     await asyncio.Event().wait()
 

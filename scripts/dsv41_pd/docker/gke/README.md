@@ -100,3 +100,54 @@ Envoy 要把整个请求体交给 EPP 解析后才转发（前缀亲和离不开
 
 注意：吞吐压测中不要抓 xprof；aiperf 经 llm-d 抓的 `/metrics` 只是某一个 rank 的（EPP 日志里的
 `parsing response: invalid character '#'` 就是它），P/D 的完整指标用 `llmd_agentx.sh` 直接抓。
+
+## 2P1D：两个 Spot P + 一个跨两台主机的 DP16/EP16 D（`2p2d/`）
+
+| 角色 | 放置 | 文件 |
+|---|---|---|
+| P × 2 | `v7x4`（Spot）两台，StatefulSet `ds2p2d-p`，每个 pod 有 prefill + `p-shim` | `2p2d/ds-2p2d.yaml`（`ds2p2d-d` 缩到 0） |
+| D × 1 | `zzl-np-tpuv7-8`（2x2x2，DWS）两台主机，StatefulSet `ds2p2d-d16`：host 0 带 API（rank 0-7），host 1 headless（rank 8-15） | `2p2d/ds-d16.yaml`、`2p2d/d16_launch.sh` |
+| 入口 | helm release `llmd2`，InferencePool 选 `llm-d.ai/guide=dsv41-2p2d` | `2p2d/router-values-2p2d.yaml` |
+
+- D 的启动参数照 CI 的 `dsv41_flash_dp16_c768_decode`：`TPU_MULTIHOST_BACKEND=mp`、push kernel、静态 EPLB `dsv41_flash_dp16_c768`；
+  Engram 用 `TPU_DEEPSEEK_V41_ENGRAM_HBM=off`（`auto` 在 EP16 选 `first`，镜像里没有 KV block 对齐的修复，Raiden 不接受 KV 池），
+  KV 传输沿用 Raiden。`d16_launch.sh` 去掉 `start_1p1d_epic.sh` 的单机绑定后启动。
+- D 的两台主机各有 sidecar + `d-shim`（`--rank-offset 0/8`），EPP 看到 D 的 16 个端点，按 rank 数分流。
+- `p-shim` 的额外参数在 ConfigMap `ds2p2d-shim` 的 `p_extra_args` 里（现在是 `--p-balance 16`），改完等约 1 分钟，
+  `kubectl exec <pod> -c p-shim -- pkill -f dp_rank_shim` 只重启转发层。
+- `check_2p1d.sh`：等 P/D 就绪（节点 Ready、pod 不在删除中）→ 冒烟 → PD logprob → `BENCH=1` 时开压测。
+  `ab_warmup.sh` / `warmup_report.py`：P 转发层开关的 warmup 对比。
+
+坑：
+
+- **`/metrics` 连接泄漏**（已修）：EPP 每秒多次抓每个端点，转发层原来逐次转给上游，没有超时也不合并。DP16 head 的 `/metrics`
+  有 16 个引擎、两台主机的转发层都打它，响应慢，请求越积越多；12 小时后每台 D 主机约 2.8 万个连接到 `:8300`，临时端口用光，
+  D 请求报 `Cannot assign requested address`，head 的 `/metrics` 也不再响应（只能重建 D）。现在 8 个端口共享一次上游抓取，
+  缓存 0.5 s，超时 5 s。
+- **AgentX 的 warmup 里任何一个请求失败，aiperf 就中止整轮**（`warmup_failure`）：P 被 Spot 回收、D 出错都会让这一轮作废。
+- AgentX scenario 要求 `--benchmark-duration >= 900`；只测 warmup 时用 `AIPERF_EXTRA=--unsafe-override`。
+- Spot 节点被回收后 pod 状态会短时间仍显示 ready，就绪判断要同时看节点。
+- `llmd` 和 `llmd2` 两个 release 不能共存（chart 的 ConfigMap `envoy` 名字固定）。
+
+### P 转发层的延迟绑定（`--p-balance 16`）
+
+AgentX 开头的 warmup 是每条轨迹一个 `max_tokens=1` 的冷请求（c1024 约 1100 个、2.07 亿 token，最长 87.5 万 token），
+10 s 内全部到达。原来每个请求到达时就绑定 rank，进 vLLM 队列后不能再挪；prefill 时间随长度超线性增长，按 token 数分不平，
+最后只剩一两个 rank 在跑，其余空闲（c1024 到 warmup 90% 的时间点 16 个 rank 只剩 1 个在跑）。
+`--p-balance 16`：本 rank 和其他 rank 都没有缓存前缀的请求，在 rank 满（16 个 running，即 P 的 `max-num-seqs`）时留在转发层排队，
+哪个 rank 先空出来交给哪个；有前缀命中的照旧发到它的 rank，之前被挪走的对话跟到新 rank。
+
+| 2P1D c1024 warmup | 时长 | 前 8.9 分钟完成 |
+|---|---|---|
+| 关 | 16.7 分钟 | 890 个请求 / 1.13 亿 token |
+| 开 | 11.5 分钟（完整压测里实测） | 1051 个 / 1.73 亿 token |
+
+### 结果（AgentX 3600 s，经 llm-d，2026-11-27）
+
+| 配置 | 芯片 | req/s | 输出 tok/s | TTFT 平均 / P50 / P90 / P99 (s) | ITL 平均 / P50 (ms) | P / D 命中 | D rank 负载 最多/最少 | warmup |
+|---|---|---|---|---|---|---|---|---|
+| 1P1D（EP8 D），c512 | 8 | 8.96 | 9,376 | 2.07 / 1.18 / 2.25 / 18.5 | 10.4 / — | 94.2% / 76.2% | 12.8 / 9.4 | 16.6 分钟 |
+| 2P1D（EP16 D），c1024，`--p-balance 16` | 16 | 18.24 | 19,044 | 2.05 / 1.11 / 2.12 / 17.8 | 11.0 / 10.5 | 94.7% / 64.7% | 13.8 / 9.3 | 11.5 分钟 |
+
+D 命中率低于 1P1D：D 的两台主机各自在本机 8 个 rank 里选，同一对话后续轮次被 EPP 发到另一台主机时用不上之前的前缀。
+改进方向：两台主机的 sidecar 交给同一个转发层，在 16 个 rank 里统一按 toy 规则选。

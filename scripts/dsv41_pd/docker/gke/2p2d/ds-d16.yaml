@@ -1,0 +1,114 @@
+# A third D for the 2P2D (ds-2p2d.yaml): DP16/EP16 over both hosts of the 2x2x2 slice (node pool zzl-np-tpuv7-8, DWS),
+# static EPLB dsv41_flash_dp16_c768. One vLLM server, two pods (StatefulSet, one per host):
+#   ds2p2d-d16-0: decode with the API on :8300 (ranks 0-7) + d-shim 8310-8317 -> ranks 0-7  + llm-d sidecar 8110-8117
+#   ds2p2d-d16-1: decode --headless (ranks 8-15)            + d-shim 8310-8317 -> ranks 8-15 + llm-d sidecar 8110-8117
+# Both shims forward to the head's API; each picks among its own host's 8 ranks with the toy D rule. The EPP sees 16
+# endpoints for this D (twice an EP8 D's 8), so its share of decode traffic follows its rank count.
+# The launcher is d16_launch.sh (ConfigMap ds2p2d-d16), shim from ConfigMap ds2p2d-shim.
+#
+# Used as the only D of a 2P1D (P = ds2p2d-p on Spot, 2 x 4 chips; D = this, 8 chips) with ds2p2d-d scaled to 0;
+# the pods carry the llmd2 InferencePool label (llm-d.ai/guide=dsv41-2p2d) from the start.
+# Placement: preempts the slice's placeholder pods (priority 0) with zzl-tpu-workload (1000). The 1P1D's 2x2x2 fallback P
+# (zzl-tpu-workload-high, dsv41-pd-fallback.yaml) must be scaled to 0 first, with its failover watcher removed.
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ds2p2d-d16, namespace: default}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true     # host 1 resolves host 0 before the server (which needs both) is up
+  selector: {app: ds2p2d-d16}
+  ports: [{name: http, port: 8300}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: ds2p2d-d16, namespace: default}
+spec:
+  serviceName: ds2p2d-d16
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: ds2p2d-d16}
+  template:
+    metadata:
+      labels: {app: ds2p2d-d16, role: decode, llm-d.ai/guide: dsv41-2p2d, llm-d.ai/role: decode}
+    spec:
+      priorityClassName: zzl-tpu-workload
+      hostNetwork: true
+      hostIPC: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 60
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: cloud.google.com/gke-nodepool, operator: In, values: [zzl-np-tpuv7-8]}
+                  - {key: cloud.google.com/gke-tpu-accelerator, operator: In, values: [tpu7x]}
+                  - {key: cloud.google.com/gke-tpu-topology, operator: In, values: ["2x2x2"]}
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {app: ds2p2d-d16}}
+              topologyKey: kubernetes.io/hostname
+      tolerations:
+        - {key: google.com/tpu, operator: Exists, effect: NoSchedule}
+        - {key: cloud.google.com/gke-queued, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: decode
+          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
+          command: ["bash", "/launch/d16_launch.sh"]
+          securityContext: {privileged: true}
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: HOST_IP
+              valueFrom: {fieldRef: {fieldPath: status.hostIP}}
+            - {name: TPU_RAIDEN_ENGINE_ID, value: ds2p2d-d16}
+            - {name: TPU_RAIDEN_JOB_NAME, value: ds2p2d-d16}
+            - {name: TPU_KV_TRANSFER_NAMESPACE, value: ds2p2d-d16}
+            - {name: VLLM_CACHE_ROOT, value: /cache/vllm}
+            - {name: TMPDIR, value: /tmp/dsv41-tmp}
+          resources:
+            limits: {google.com/tpu: "4"}
+            requests: {google.com/tpu: "4"}
+          readinessProbe:      # the one API lives on host 0; both pods are ready when it is
+            exec:
+              command: ["python3", "-c", "import urllib.request as u; u.urlopen('http://ds2p2d-d16-0.ds2p2d-d16.default.svc.cluster.local:8300/health', timeout=5)"]
+            periodSeconds: 15
+            timeoutSeconds: 10
+          volumeMounts:
+            - {name: cache, mountPath: /cache}
+            - {name: launch, mountPath: /launch}
+        - name: d-shim
+          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
+          command: ["bash", "-c"]
+          args:
+            - >-
+              exec python3 /shim/dp_rank_shim.py
+              --upstream http://ds2p2d-d16-0.ds2p2d-d16.default.svc.cluster.local:8300
+              --base-port 8310 --ranks 8 --rank-offset $(( ${POD_NAME##*-} * 8 )) --decode-router
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          readinessProbe:
+            tcpSocket: {port: 8313}
+            periodSeconds: 15
+          volumeMounts:
+            - {name: shim, mountPath: /shim}
+        - name: sidecar
+          image: ghcr.io/llm-d/llm-d-router-disagg-sidecar:v1.0.0
+          args: ["--port=8110", "--model-server-port=8310", "--data-parallel-size=8", "--kv-connector=nixlv2",
+                 "--secure-serving=false", "--zap-log-level=1"]
+          env:
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          readinessProbe:
+            tcpSocket: {port: 8113}
+            periodSeconds: 15
+      volumes:
+        - name: cache            # node-local: two hosts compiling into one NFS directory at once is untested
+          hostPath: {path: /var/tmp/dsv41-d16-cache, type: DirectoryOrCreate}
+        - name: launch
+          configMap: {name: ds2p2d-d16}
+        - name: shim
+          configMap: {name: ds2p2d-shim}

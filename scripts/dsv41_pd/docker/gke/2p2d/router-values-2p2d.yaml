@@ -1,0 +1,69 @@
+# llm-d router for the 2P2D (release llmd2; ../2p2d/ds-2p2d.yaml). Same as ../llmd/router-values.yaml except:
+#   - pods selected by llm-d.ai/guide=dsv41-2p2d (16 P-rank and 16 D-rank endpoints);
+#   - decode profile prefix-cache-scorer 2 : active-request-scorer 1: with two D pods the EPP has to pick the D pod
+#     that holds the prefix; the D shim (--decode-router) then picks the rank inside it like the toy proxy.
+router:
+  modelServers:
+    matchLabels:
+      llm-d.ai/guide: dsv41-2p2d
+    targetPorts:
+      - number: 8110
+      - number: 8111
+      - number: 8112
+      - number: 8113
+      - number: 8114
+      - number: 8115
+      - number: 8116
+      - number: 8117
+  epp:
+    replicas: 1
+    pluginsConfigFile: "pd-config.yaml"
+    pluginsCustomConfig:
+      pd-config.yaml: |
+        apiVersion: llm-d.ai/v1
+        kind: EndpointPickerConfig
+        plugins:
+        - type: always-disagg-pd-decider
+        - type: disagg-profile-handler
+          parameters:
+            deciders:
+              prefill: always-disagg-pd-decider
+        - type: prefill-filter
+        - type: decode-filter
+        - type: approx-prefix-cache-producer
+          parameters:
+            # vLLM --block-size 256 (dsv41-pd image default); AgentX contexts reach ~10^6 tokens
+            blockSizeTokens: 256
+            maxPrefixTokensToMatch: 1048576
+            autoTune: false
+            # one endpoint = one rank: ~8.9M tokens of P KV per rank / 256
+            lruCapacityPerServer: 35000
+        - type: inflight-load-producer
+        - type: prefix-cache-affinity-filter
+          parameters:
+            affinityThreshold: 0.05
+            maxTTFTPenaltyMs: 0
+            # guide default (H200 reference); re-calibrate for v7x DSv4.1 per rank
+            peakPrefillThroughput: 33821
+        - type: token-load-scorer
+        - type: active-request-scorer
+        - type: prefix-cache-scorer
+        - type: max-score-picker
+        schedulingProfiles:
+        - name: prefill
+          plugins:
+          - pluginRef: prefill-filter
+          - pluginRef: prefix-cache-affinity-filter
+          - pluginRef: prefix-cache-scorer
+            weight: 10
+          - pluginRef: token-load-scorer
+            weight: 1
+          - pluginRef: max-score-picker
+        - name: decode
+          plugins:
+          - pluginRef: decode-filter
+          - pluginRef: prefix-cache-scorer
+            weight: 2
+          - pluginRef: active-request-scorer
+            weight: 1
+          - pluginRef: max-score-picker
