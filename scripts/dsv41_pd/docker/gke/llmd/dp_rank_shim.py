@@ -20,6 +20,15 @@ With it the shim picks the D rank itself for every completion request and overri
 passes through this one process, so its in-flight counts are exact. Same block hashing as the toy proxy
 (_PrefixRouter._text, 2048-char blake2b chain), same LRU size per rank (PROXY_DECODE_RANK_TOKENS 8874043), slack 2.
 
+Two-host D (DP16 over two 8-rank hosts, one API on host 0): each host runs a sidecar + shim so the EPP sees all 16
+ranks, but the toy D rule has to see all 16 ranks too, or a conversation whose next turn the EPP sends to the other
+host loses its D prefix (D hit 76% -> 65% at AgentX c1024 with a router per host). So host 0's shim routes over all of
+them (--decode-router --decode-router-ranks 16) and host 1's shim relays its completion requests to host 0's shim
+(--decode-relay http://<host 0>:8310) untouched; host 1 still answers /metrics for its own ranks (--rank-offset 8).
+
+Extra arguments are also read from /shim/extra_args.$POD_NAME when that file exists (one ConfigMap for both hosts of
+a StatefulSet, per-pod roles; changing them restarts only the shim, not vLLM).
+
 --p-balance CAP (on P): late rank binding for requests without a cached prefix. vLLM queues a request on the rank it
 was sent to; under a burst (AgentX warmup: ~1000 cache-busted first turns of up to 875k tokens within 10 s) the router
 spreads them by count/tokens, prefill time grows faster than the prompt, and the burst ends only when the unluckiest
@@ -49,7 +58,9 @@ import asyncio
 import base64
 import collections
 import hashlib
+import os
 import re
+import shlex
 import sys
 import time
 import traceback
@@ -78,8 +89,8 @@ class DecodeRouter:
     BLOCK_CHARS = 2048
     CHARS_PER_TOKEN = 3.5
 
-    def __init__(self, dp: int, rank_tokens: int = 8874043, slack: int = 2):
-        self.dp, self.slack = dp, slack
+    def __init__(self, dp: int, rank_tokens: int = 8874043, slack: int = 2, policy: str = "toy"):
+        self.dp, self.slack, self.policy = dp, slack, policy
         self.capacity = int(rank_tokens * self.CHARS_PER_TOKEN / self.BLOCK_CHARS)
         self.active = [0] * dp
         self.caches = [collections.OrderedDict() for _ in range(dp)]
@@ -127,6 +138,19 @@ class DecodeRouter:
         home = max(range(self.dp), key=lambda r: (matches[r], -self.active[r]))
         if matches[home] == 0:
             best = least
+        elif self.policy == "bounded":
+            # Lockstep DP steps at the pace of the busiest rank, so bound a rank's load by the mean, not by the idlest
+            # of 16: keep the prefix's rank while it stays within mean + slack, else the longest prefix among the
+            # ranks that do (a conversation's earlier ranks still hold older parts of it).
+            limit = sum(self.active) / self.dp + self.slack
+            if self.active[home] < limit:
+                best = home
+            else:
+                ok = [r for r in range(self.dp) if self.active[r] < limit] or [least]
+                best = max(ok, key=lambda r: (matches[r], -self.active[r]))
+                STATS["d_moved"] += 1
+                if matches[best]:
+                    STATS["d_moved_partial"] = STATS.get("d_moved_partial", 0) + 1
         elif self.active[home] - self.active[least] > self.slack:
             best = least
             STATS["d_moved"] += 1
@@ -258,7 +282,7 @@ def log(msg: str) -> None:
 
 
 def make_app(upstream: str, rank: int, holder: dict, reuse_ids: bool, drouter, offset: int = 0,
-             pbal=None) -> web.Application:
+             pbal=None, relay: str = "") -> web.Application:
     async def metrics(request: web.Request) -> web.Response:
         text = await holder["metrics"].get()
         if text is None:
@@ -271,6 +295,9 @@ def make_app(upstream: str, rank: int, holder: dict, reuse_ids: bool, drouter, o
         headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP}
         headers["X-data-parallel-rank"] = str(rank)
         body = await request.read()
+        if relay and request.method == "POST" and body and request.path.endswith("completions"):
+            STATS["relayed"] = STATS.get("relayed", 0) + 1     # host 0's shim unpacks and picks the rank
+            return await forward(request, headers, body, relay)
         d_rank = None
         if request.method == "POST" and body and request.path.endswith("completions") and b"prompt_token_ids_b64" in body:
             try:  # D side: unpack the ids the P shim packed (see module docstring)
@@ -306,7 +333,7 @@ def make_app(upstream: str, rank: int, holder: dict, reuse_ids: bool, drouter, o
             if p_rank is not None:
                 pbal.release(p_rank)
 
-    async def forward(request, headers, body):
+    async def forward(request, headers, body, base=None):
         rewrite = False
         if reuse_ids and request.method == "POST" and body and request.path.endswith("completions"):
             try:
@@ -319,7 +346,7 @@ def make_app(upstream: str, rank: int, holder: dict, reuse_ids: bool, drouter, o
                 pass
         for attempt in (0, 1):
             try:
-                async with holder["s"].request(request.method, upstream + request.rel_url.path_qs,
+                async with holder["s"].request(request.method, (base or upstream) + request.rel_url.path_qs,
                                                headers=headers, data=body or None) as r:
                     if rewrite and r.status == 200:
                         data = await r.read()
@@ -382,15 +409,26 @@ async def main() -> None:
     ap.add_argument("--reuse-prompt-ids", action="store_true")
     ap.add_argument("--decode-router", action="store_true", help="pick the D rank like the toy proxy (D side)")
     ap.add_argument("--decode-slack", type=int, default=2)
+    ap.add_argument("--decode-policy", choices=["toy", "bounded"], default="toy",
+                    help="toy: move off the prefix's rank when it runs > SLACK above the idlest rank (the toy proxy); "
+                         "bounded: only when it runs >= mean + SLACK, to the longest prefix among ranks under that")
     ap.add_argument("--decode-rank-tokens", type=int, default=8874043)
     ap.add_argument("--p-balance", type=int, default=0, metavar="CAP",
                     help="P: late rank binding for uncached requests, CAP in-flight per rank (P's max-num-seqs); 0 = off")
     ap.add_argument("--p-rank-tokens", type=int, default=8874043)
     ap.add_argument("--rank-offset", type=int, default=0,
                     help="first DP rank behind these ports (8 on the headless host of a two-host DP16 server)")
-    a = ap.parse_args()
+    ap.add_argument("--decode-router-ranks", type=int, default=0,
+                    help="ranks the D router chooses among (default --ranks; 16 on host 0 of a two-host DP16 D)")
+    ap.add_argument("--decode-relay", default="", help="send completion requests to this shim (host 1 of a two-host D)")
+    argv = sys.argv[1:]
+    extra = f"/shim/extra_args.{os.environ.get('POD_NAME', '')}"
+    if os.environ.get("POD_NAME") and os.path.exists(extra):
+        argv += shlex.split(open(extra).read())
+    a = ap.parse_args(argv)
     # One router for all ports: it sees every D request, so its in-flight counts are exact.
-    drouter = DecodeRouter(a.ranks, a.decode_rank_tokens, a.decode_slack) if a.decode_router else None
+    drouter = (DecodeRouter(a.decode_router_ranks or a.ranks, a.decode_rank_tokens, a.decode_slack, a.decode_policy)
+               if a.decode_router else None)
     pbal = PrefillBalancer(a.ranks, a.p_balance, a.p_rank_tokens) if a.p_balance > 0 else None
     holder = {"s": aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=None, sock_connect=10),
@@ -398,13 +436,14 @@ async def main() -> None:
     holder["metrics"] = MetricsCache(holder, a.upstream.rstrip("/") + "/metrics")
     for i in range(a.ranks):
         runner = web.AppRunner(make_app(a.upstream.rstrip("/"), a.rank_offset + i, holder, a.reuse_prompt_ids, drouter,
-                                        a.rank_offset, pbal),
+                                        a.rank_offset, pbal, a.decode_relay.rstrip("/")),
                                access_log=None, keepalive_timeout=120)
         await runner.setup()
         await web.TCPSite(runner, a.host, a.base_port + i).start()
     print(f"dp_rank_shim: ports {a.base_port}-{a.base_port + a.ranks - 1} -> {a.upstream} "
           f"(X-data-parallel-rank {a.rank_offset}-{a.rank_offset + a.ranks - 1}{', reuse prompt ids' if a.reuse_prompt_ids else ''}"
-          f"{f', toy decode routing slack {a.decode_slack}' if drouter else ''}"
+          f"{f', {a.decode_policy} decode routing over {drouter.dp} ranks, slack {a.decode_slack}' if drouter else ''}"
+          f"{f', completions relayed to {a.decode_relay}' if a.decode_relay else ''}"
           f"{f', P late binding cap {a.p_balance}' if pbal else ''})", flush=True)
     asyncio.create_task(report())
     await asyncio.Event().wait()

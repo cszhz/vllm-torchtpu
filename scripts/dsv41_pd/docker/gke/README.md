@@ -106,7 +106,7 @@ Envoy 要把整个请求体交给 EPP 解析后才转发（前缀亲和离不开
 | 角色 | 放置 | 文件 |
 |---|---|---|
 | P × 2 | `v7x4`（Spot）两台，StatefulSet `ds2p2d-p`，每个 pod 有 prefill + `p-shim` | `2p2d/ds-2p2d.yaml`（`ds2p2d-d` 缩到 0） |
-| D × 1 | `zzl-np-tpuv7-8`（2x2x2，DWS）两台主机，StatefulSet `ds2p2d-d16`：host 0 带 API（rank 0-7），host 1 headless（rank 8-15） | `2p2d/ds-d16.yaml`、`2p2d/d16_launch.sh` |
+| D × 1 | 2x2x2 两台主机：`zzl-np-tpuv7-8`（DWS）或 `zzl-np-tpuv7-8s`（Spot，0–2 台自动扩缩），StatefulSet `ds2p2d-d16`：host 0 带 API（rank 0-7），host 1 headless（rank 8-15） | `2p2d/ds-d16.yaml`、`2p2d/d16_launch.sh` |
 | 入口 | helm release `llmd2`，InferencePool 选 `llm-d.ai/guide=dsv41-2p2d` | `2p2d/router-values-2p2d.yaml` |
 
 - D 的启动参数照 CI 的 `dsv41_flash_dp16_c768_decode`：`TPU_MULTIHOST_BACKEND=mp`、push kernel、静态 EPLB `dsv41_flash_dp16_c768`；
@@ -151,3 +151,41 @@ AgentX 开头的 warmup 是每条轨迹一个 `max_tokens=1` 的冷请求（c102
 
 D 命中率低于 1P1D：D 的两台主机各自在本机 8 个 rank 里选，同一对话后续轮次被 EPP 发到另一台主机时用不上之前的前缀。
 改进方向：两台主机的 sidecar 交给同一个转发层，在 16 个 rank 里统一按 toy 规则选。
+
+### D 的统一路由和 EPLB（2026-11-28 — 11-29）
+
+路由：两台 D 主机的 `d-shim` 不再各自选 rank。host 0 的转发层在 16 个 rank 里统一选（`--decode-router-ranks 16`），
+host 1 把请求中继给它（`--decode-relay`），参数在 ConfigMap `ds2p2d-shim` 的 `extra_args.<pod>`（`shim_configmap.sh`）。
+选 rank 用 `--decode-policy bounded`：某个 rank 的负载超过平均值加 slack 才挪走，挪时选前缀最长的 rank。
+
+EPLB：每轮由 `exp_d16.sh <名字> envs/<x>.env` 换 D 的 `d16_env.sh` 并重建 D；`bench_until_valid.sh` 只重跑压测，
+直到 aiperf 错误率 < 0.5%、请求数 > 3 万，而且压测期间 P/D pod 都没有重建或重启（Spot P 被回收不一定表现为错误，但会把数字带偏）。
+
+| 编号 | D 配置 | req/s | 输出 tok/s | TTFT P50 / P90 (s) | ITL 平均 / P50 (ms) | P / D 命中 |
+|---|---|---|---|---|---|---|
+| — | 每台主机各自路由，静态 c768 | 18.24 | 19,044 | 1.11 / 2.12 | 11.0 / 10.5 | 94.7% / 64.7% |
+| — | 16 rank 统一路由（toy 规则） | 18.57 | 19,453 | 1.12 / 2.09 | 9.7 / 9.5 | 94.8% / 74.3% |
+| E0 | + bounded 策略（`envs/static_c768.env`） | 18.83 | 19,775 | 1.07 / 2.00 | 9.0 / 8.8 | 94.8% / 88.1% |
+| E1 | 动态 EPLB，镜像原样（`envs/dynamic_eplb.env`） | 18.78 | 19,694 | 1.08 / 2.00 | 9.2 / 9.0 | 94.8% / 88.0% |
+| E1b–d | 动态 EPLB，门槛 0.1（`envs/dynamic_eplb_relaxed.env`），3 次 | 18.91–18.97 | 19,846–19,916 | 1.07–1.09 / 1.99–2.02 | 8.8–8.9 / 8.6–8.7 | 94.8% / 88.2–88.4% |
+| **E2** | **AgentX 静态布局**（`envs/agentx_layout.env`） | **18.91** | **19,822** | 1.09 / 2.06 | 8.9 / 8.6 | 94.8% / 87.8% |
+
+- **默认用 E2 的 AgentX 静态布局** `dsv41_flash_dp16_agentx_c1024`（`src/vllm_torchtpu/expert_placements/`；
+  镜像 `4b0fb058d` 里没有，`envs/agentx_layout.env` 从 NFS 的 `/dump/layouts/` 读）。和动态 EPLB（门槛 0.1）在误差内一样，
+  但不需要 `eplb_hook/`，运行时也不改布局。
+- 镜像的动态 EPLB 只在每个 rank 至少有 0.8 × `max_num_seqs`（约 51）个请求时采样；D 每个 rank 只有 7–12 个，原样不会触发（E1）。
+  `eplb_hook/sitecustomize.py` 把门槛降到 0.1 后，warmup 刚结束 3 秒内收敛 5 代布局然后冻结。
+- AgentX 布局怎么来的：E1d 用钩子全程采集动态 EPLB 的专家负载计数（读回是异步的，要先 `issue_now()` 再 `flush()` + `snapshot()`，
+  否则冻结后读到的全是旧值），`solve_agentx_layout.py` 按 110 段 × 2000 步求解。离线（`check_layout.py`）moe_lb 从 c768 的 2.95
+  （和不做布局的 3.04 差不多）降到 1.21，每层 MoE 最慢 rank 预测 203.7 → 175.2 µs（−14%）。端到端几乎看不出来：
+  D 每个 rank 只有 7–12 个请求，MoE 不是瓶颈。
+- 路由的收益远大于 EPLB：D 命中 64.7% → 88%，ITL 11.0 → 9.0 ms；EPLB 再从 9.0 降到 8.8–8.9 ms。
+
+运维：
+
+- DWS 预订 7 天到期（`maxRunDurationSeconds` 604800），到点节点被收回、ProvisioningRequest 被删，节点不会自己回来；
+  重新排队一般要约 10 天。Spot 池 `zzl-np-tpuv7-8s`（`--tpu-topology 2x2x2 --spot`，placement policy `zzl-tpu7x-wp-2x2x2`）
+  建成 0–2 台自动扩缩，D pending 时由集群自动扩缩一直重试（直接建 2 台遇到 GCE_STOCKOUT 会让节点池进 ERROR，只能删掉重建）。
+  `ds-d16.yaml` 两个池都接受，podAffinity 保证两台主机在同一个池（同一个切片）。D 在 Spot 上时，一台被回收整个 D 重启，冷启动约 1 小时。
+- `check_2p1d.sh` 的 EPP 端点数按 EndpointSlice 里 Ready 的 pod × 8 计（EPP 日志里没有端点列表）。
+

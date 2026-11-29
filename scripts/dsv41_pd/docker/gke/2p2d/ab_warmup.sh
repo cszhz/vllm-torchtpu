@@ -24,8 +24,7 @@ until ready ds2p2d-p-0 && ready ds2p2d-p-1 && ready ds2p2d-d16-0 && ready ds2p2d
 echo "READY $(date +%T)"
 
 set_arm() {   # extra args
-  kubectl -n $NS create configmap ds2p2d-shim --from-file="$L/dp_rank_shim.py" --from-literal=p_extra_args="$1" \
-    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  P_SHIM_EXTRA_ARGS="$1" bash "$HERE/shim_configmap.sh" >/dev/null
   for p in ds2p2d-p-0 ds2p2d-p-1; do
     until [[ "$(kubectl -n $NS exec $p -c p-shim -- cat /shim/p_extra_args 2>/dev/null)" == "$1" ]]; do sleep 10; done
     kubectl -n $NS exec $p -c p-shim -- pkill -f "[d]p_rank_shim.py" || true

@@ -20,6 +20,9 @@ else
   [[ -n "$HEAD_IP" ]] || { echo "cannot resolve $HEAD_HOST" >&2; exit 1; }
 fi
 echo "d16 host $INDEX ($HOST_IP), head $HEAD_IP"
+# Per-experiment settings (ConfigMap ds2p2d-d16 key d16_env.sh, written by exp_d16.sh), sourced before the defaults
+# below so they can override any of them (TPU_EXPERT_PLACEMENT, TPU_MOE_EPLB_*, EPLB_DUMP_DIR, PYTHONPATH, ...).
+if [[ -s /launch/d16_env.sh ]]; then echo "d16_env.sh:"; sed 's/^/  /' /launch/d16_env.sh; source /launch/d16_env.sh; fi
 
 export VENV=/opt/venv-epic CODE_DIR=/opt/vllm-torchtpu POD_IP=$HOST_IP
 [[ -e /tmp/dsv41-tokenizer ]] || ln -s /opt/dsv41-tokenizer /tmp/dsv41-tokenizer
@@ -59,11 +62,17 @@ sed -e '/^export TPU_PROCESS_BOUNDS=/d' -e '/^export TPU_CHIPS_PER_PROCESS_BOUND
     -e 's|--api-server-count "${API_SERVERS:-4}"|${API_ARGS}|' \
     -e 's|--xla_tpu_dvfs_p_state=${DVFS_P_STATE:-7}"|--xla_tpu_dvfs_p_state=${DVFS_P_STATE:-7} ${LIBTPU_EXTRA}"|' \
     "$CODE_DIR/scripts/dsv41_pd/start_1p1d_epic.sh" > "$S"
-for want in 'data-parallel-size-local 8' '${API_ARGS}' '${LIBTPU_EXTRA}'; do
+# EPLB_HOOK_PATH (eplb_hook/): ahead of src/, whose own sitecustomize.py would shadow the hook's
+sed -i 's|^export PYTHONPATH="${CODE_DIR}/src|export PYTHONPATH="${EPLB_HOOK_PATH:+${EPLB_HOOK_PATH}:}${CODE_DIR}/src|' "$S"
+for want in 'data-parallel-size-local 8' '${API_ARGS}' '${LIBTPU_EXTRA}' 'EPLB_HOOK_PATH'; do
   grep -qF -- "$want" "$S" || { echo "start_1p1d_epic.sh changed: no '$want' after patching" >&2; exit 1; }
 done
 if grep -qE '^export (TPU_PROCESS_BOUNDS|TPU_TOPOLOGY|TPU_VISIBLE_DEVICES)=' "$S"; then
   echo "single-host pinning left in $S" >&2; exit 1
 fi
 env | grep -E '^(TPU_|MOE_|TORCH_TPU|MASTER_)' | sort | sed 's/^/env: /'
+if [[ -n "${D16_LOG_DIR:-}" ]]; then   # keep the whole log (kubectl's copy rotates within the hour)
+  mkdir -p "$D16_LOG_DIR"; LOG="$D16_LOG_DIR/$POD_NAME-$(date +%m%d-%H%M).log"; echo "log -> $LOG"
+  bash "$S" decode 2>&1 | tee -a "$LOG"; exit "${PIPESTATUS[0]}"
+fi
 exec bash "$S" decode

@@ -7,8 +7,7 @@ HELM=${HELM:-$(command -v helm || echo ~/bin/helm)}
 CHART=${CHART:-oci://ghcr.io/llm-d/charts/llm-d-router-standalone}; CHART_VERSION=${CHART_VERSION:-v1.0.0}
 GAIE_VERSION=${GAIE_VERSION:-v1.6.2}
 
-kubectl -n $NS create configmap ds2p2d-shim --from-file="$HERE/../llmd/dp_rank_shim.py" \
-  --from-literal=p_extra_args="${P_SHIM_EXTRA_ARGS:-}" --dry-run=client -o yaml | kubectl apply -f -
+bash "$HERE/shim_configmap.sh"
 kubectl apply --dry-run=server -f "$HERE/ds-2p2d.yaml" >/dev/null || exit 1
 kubectl apply -f "$HERE/ds-2p2d.yaml" || exit 1
 kubectl apply --server-side -f "https://github.com/kubernetes-sigs/gateway-api-inference-extension/releases/download/$GAIE_VERSION/v1-manifests.yaml" >/dev/null

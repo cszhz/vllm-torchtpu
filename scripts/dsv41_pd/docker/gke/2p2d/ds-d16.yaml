@@ -4,7 +4,8 @@
 #   ds2p2d-d16-1: decode --headless (ranks 8-15)            + d-shim 8310-8317 -> ranks 8-15 + llm-d sidecar 8110-8117
 # Both shims forward to the head's API; each picks among its own host's 8 ranks with the toy D rule. The EPP sees 16
 # endpoints for this D (twice an EP8 D's 8), so its share of decode traffic follows its rank count.
-# The launcher is d16_launch.sh (ConfigMap ds2p2d-d16), shim from ConfigMap ds2p2d-shim.
+# The launcher is d16_launch.sh (ConfigMap ds2p2d-d16, plus the experiment's d16_env.sh: exp_d16.sh), shim from
+# ConfigMap ds2p2d-shim (shim_configmap.sh).
 #
 # Used as the only D of a 2P1D (P = ds2p2d-p on Spot, 2 x 4 chips; D = this, 8 chips) with ds2p2d-d scaled to 0;
 # the pods carry the llmd2 InferencePool label (llm-d.ai/guide=dsv41-2p2d) from the start.
@@ -43,9 +44,13 @@ spec:
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
               - matchExpressions:
-                  - {key: cloud.google.com/gke-nodepool, operator: In, values: [zzl-np-tpuv7-8]}
+                  - {key: cloud.google.com/gke-nodepool, operator: In, values: [zzl-np-tpuv7-8, zzl-np-tpuv7-8s]}   # DWS or Spot 2x2x2
                   - {key: cloud.google.com/gke-tpu-accelerator, operator: In, values: [tpu7x]}
                   - {key: cloud.google.com/gke-tpu-topology, operator: In, values: ["2x2x2"]}
+        podAffinity:       # both hosts in the same pool (= the same 2x2x2 slice) when DWS and Spot are both up
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {app: ds2p2d-d16}}
+              topologyKey: cloud.google.com/gke-nodepool
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector: {matchLabels: {app: ds2p2d-d16}}
@@ -79,6 +84,8 @@ spec:
           volumeMounts:
             - {name: cache, mountPath: /cache}
             - {name: launch, mountPath: /launch}
+            - {name: eplb-hook, mountPath: /eplb-hook}   # sitecustomize.py, active only with EPLB_DUMP_DIR
+            - {name: dump, mountPath: /dump}
         - name: d-shim
           image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
           command: ["bash", "-c"]
@@ -110,5 +117,9 @@ spec:
           hostPath: {path: /var/tmp/dsv41-d16-cache, type: DirectoryOrCreate}
         - name: launch
           configMap: {name: ds2p2d-d16}
+        - name: eplb-hook
+          configMap: {name: ds2p2d-eplb-hook}
+        - name: dump              # Dynamic EPLB load windows (eplb_hook/sitecustomize.py), read by solve_agentx_layout.py
+          nfs: {server: 10.128.0.30, path: /zzlfs/temu/gke-dsv41-cache/eplb-dump}
         - name: shim
           configMap: {name: ds2p2d-shim}

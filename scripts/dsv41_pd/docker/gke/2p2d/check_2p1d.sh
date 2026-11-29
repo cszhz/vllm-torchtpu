@@ -22,7 +22,10 @@ until ready ds2p2d-p-0 && ready ds2p2d-p-1 && ready ds2p2d-d16-0 && ready ds2p2d
 echo "READY $(date +%T)"
 sleep 30
 E=$(kubectl -n $NS get pods -o name | grep llmd2-epp | head -1)
-echo "EPP endpoints: $(kubectl -n $NS logs $E -c epp --since=60s 2>&1 | grep -oE '"endpoint":"[^"]+"' | sort -u | wc -l) (expect 32: 2 P x 8 + 2 D hosts x 8)"
+# The EPP's request logs carry no endpoint list; count the InferencePool's ready pods (8 target ports, one per rank, each).
+EP_PODS=$(kubectl -n $NS get endpointslices -l kubernetes.io/service-name=llmd2-epp-model-servers \
+  -o jsonpath='{range .items[*].endpoints[?(@.conditions.ready==true)]}{.targetRef.name}{"\n"}{end}' | sort -u)
+echo "EPP endpoints: $(( $(grep -c . <<<"$EP_PODS") * 8 )) (expect 32: 2 P x 8 + 2 D hosts x 8): $(echo $EP_PODS)"
 E_IP=$(kubectl -n $NS get pods -o wide | awk '/llmd2-epp/{print $6}')
 echo "== smoke via llmd2 ($E_IP:8081)"
 curl -s -m 300 "http://$E_IP:8081/v1/chat/completions" -H 'Content-Type: application/json' \
