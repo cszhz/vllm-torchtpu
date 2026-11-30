@@ -63,6 +63,27 @@ _prepared_select_op = None
 _BLOCK_TOPK_BLOCK = 8
 
 
+def _decode_score_rows(tokens: int, query_tile: int, row_limit: int) -> int:
+    """Score rows per serial tile: `row_limit` unless it pads a divisible batch.
+
+    The pipelined decode path needs the rows to tile the batch exactly. When
+    the budget-limited choice would pad (384 rows at 512k: 256, padded to 512),
+    take the largest query-tile multiple within the budget that divides
+    `tokens` instead (192); otherwise keep the budget-limited choice.
+    """
+    rows = min(max(tokens, query_tile), row_limit)
+    if tokens <= rows or tokens % rows == 0:
+        return rows
+    for divisor in range(row_limit // query_tile * query_tile, 0, -query_tile):
+        if tokens % divisor == 0:
+            return divisor
+    return rows
+    for divisor in range(row_limit // query_tile * query_tile, 0, -query_tile):
+        if tokens % divisor == 0:
+            return divisor
+    return rows
+
+
 def paged_fp8_indexer(
     q: torch.Tensor,
     cache: "PackedFP8IndexCacheRows",
@@ -530,8 +551,9 @@ def _select_fp8_indexer_jax(
         constant_values=-1,
     )
 
-    rows = prefill_chunk_rows or min(
-        max(tokens, query_tile),
+    rows = prefill_chunk_rows or _decode_score_rows(
+        tokens,
+        query_tile,
         max(query_tile, _INDEX_UNTILED_SCORE_ELEMENTS // capacity),
     )
     padded = (tokens + rows - 1) // rows * rows
