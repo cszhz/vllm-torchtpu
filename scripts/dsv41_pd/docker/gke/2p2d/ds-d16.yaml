@@ -60,7 +60,7 @@ spec:
         - {key: cloud.google.com/gke-queued, operator: Equal, value: "true", effect: NoSchedule}
       containers:
         - name: decode
-          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
+          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:30911ae55
           command: ["bash", "/launch/d16_launch.sh"]
           securityContext: {privileged: true}
           env:
@@ -87,7 +87,7 @@ spec:
             - {name: eplb-hook, mountPath: /eplb-hook}   # sitecustomize.py, active only with EPLB_DUMP_DIR
             - {name: dump, mountPath: /dump}
         - name: d-shim
-          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
+          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:30911ae55
           command: ["bash", "-c"]
           args:
             - >-

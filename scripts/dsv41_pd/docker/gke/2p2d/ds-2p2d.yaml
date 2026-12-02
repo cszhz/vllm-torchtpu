@@ -61,7 +61,7 @@ spec:
         - {key: google.com/tpu, operator: Exists, effect: NoSchedule}
       containers:
         - name: prefill
-          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
+          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:30911ae55
           args: ["prefill"]
           securityContext: {privileged: true}
           env:
@@ -81,7 +81,7 @@ spec:
           volumeMounts:
             - {name: cache, mountPath: /cache}
         - name: p-shim
-          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
+          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:30911ae55
           # Loop + extra args from the ConfigMap (key p_extra_args, e.g. "--p-balance 16"): change the key, wait ~1 min
           # for the volume to update, then `kubectl exec <pod> -c p-shim -- pkill -f dp_rank_shim` restarts only the shim.
           command: ["bash", "-c"]
@@ -133,7 +133,7 @@ spec:
         - {key: google.com/tpu, operator: Exists, effect: NoSchedule}
       containers:
         - name: decode
-          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
+          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:30911ae55
           args: ["decode"]
           securityContext: {privileged: true}
           env:
@@ -154,7 +154,7 @@ spec:
           volumeMounts:
             - {name: cache, mountPath: /cache}
         - name: d-shim
-          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:4b0fb058d
+          image: us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:30911ae55
           command: ["python3", "/shim/dp_rank_shim.py"]
           args: ["--upstream", "http://127.0.0.1:8300", "--base-port", "8310", "--ranks", "8", "--decode-router"]
           readinessProbe:
