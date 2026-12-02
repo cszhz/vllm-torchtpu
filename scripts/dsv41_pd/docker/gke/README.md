@@ -169,6 +169,8 @@ EPLB：每轮由 `exp_d16.sh <名字> envs/<x>.env` 换 D 的 `d16_env.sh` 并�
 | E1 | 动态 EPLB，镜像原样（`envs/dynamic_eplb.env`） | 18.78 | 19,694 | 1.08 / 2.00 | 9.2 / 9.0 | 94.8% / 88.0% |
 | E1b–d | 动态 EPLB，门槛 0.1（`envs/dynamic_eplb_relaxed.env`），3 次 | 18.91–18.97 | 19,846–19,916 | 1.07–1.09 / 1.99–2.02 | 8.8–8.9 / 8.6–8.7 | 94.8% / 88.2–88.4% |
 | **E2** | **AgentX 静态布局**（`envs/agentx_layout.env`） | **18.91** | **19,822** | 1.09 / 2.06 | 8.9 / 8.6 | 94.8% / 87.8% |
+| E2 复测（12-02） | 同 E2，镜像 `4b0fb058d` | 18.91 | 19,847 | 1.07 / 2.04 | 8.9 / 8.6 | 94.8% / 88.0% |
+| **新镜像（12-02）** | **同 E2，镜像 `30911ae55`（合入上游 #3948 / #3954 / #3959）** | **19.42** | **20,442** | **0.91 / 1.70** | **7.9 / 7.7** | 94.9% / 88.6% |
 
 - **默认用 E2 的 AgentX 静态布局** `dsv41_flash_dp16_agentx_c1024`（`src/vllm_torchtpu/expert_placements/`；
   镜像 `4b0fb058d` 里没有，`envs/agentx_layout.env` 从 NFS 的 `/dump/layouts/` 读）。和动态 EPLB（门槛 0.1）在误差内一样，
@@ -180,6 +182,8 @@ EPLB：每轮由 `exp_d16.sh <名字> envs/<x>.env` 换 D 的 `d16_env.sh` 并�
   （和不做布局的 3.04 差不多）降到 1.21，每层 MoE 最慢 rank 预测 203.7 → 175.2 µs（−14%）。端到端几乎看不出来：
   D 每个 rank 只有 7–12 个请求，MoE 不是瓶颈。
 - 路由的收益远大于 EPLB：D 命中 64.7% → 88%，ITL 11.0 → 9.0 ms；EPLB 再从 9.0 降到 8.8–8.9 ms。
+- 新镜像 `30911ae55`：ITL 8.9 → 7.9 ms（−11%，#3948 的 packed decode tail / SparseCore score gather），TTFT P50 1.07 → 0.91 s，
+  req/s +2.7%。E2 复测和 11-29 的 E2 相差 < 0.2%，配置可复现。
 
 运维：
 
@@ -189,3 +193,37 @@ EPLB：每轮由 `exp_d16.sh <名字> envs/<x>.env` 换 D 的 `d16_env.sh` 并�
   `ds-d16.yaml` 两个池都接受，podAffinity 保证两台主机在同一个池（同一个切片）。D 在 Spot 上时，一台被回收整个 D 重启，冷启动约 1 小时。
 - `check_2p1d.sh` 的 EPP 端点数按 EndpointSlice 里 Ready 的 pod × 8 计（EPP 日志里没有端点列表）。
 
+
+### 测试流程（当前，2026-12-02）
+
+代码：`cszhz/dsv41-1p1d`，镜像 `dsv41-pd:30911ae55` = 本分支 + 上游 `epic/dsv41` `c7f83ed8be`（#3948、#3954、#3959）的合并；
+部署 yaml（`ds-2p2d.yaml`、`ds-d16.yaml`）已指向它。D 用 E2 的 AgentX 静态布局（ConfigMap `ds2p2d-d16` 的 `d16_env.sh`
+= `envs/agentx_layout.env`），Engram 在 host，KV 传输 Raiden，入口 llm-d `llmd2`。
+
+1. **部署**（首次）：`bash 2p2d/deploy_2p2d.sh`（P 的 StatefulSet、shim ConfigMap、llm-d router），`kubectl apply -f 2p2d/ds-d16.yaml`
+   （D）；之后 `ds2p2d-d` 保持 0 副本。D 的节点来自 DWS 池或 Spot 池，没有节点时 pod Pending，由集群自动扩缩重试。
+2. **压测**：`bash 2p2d/bench_until_valid.sh <名字> [重试次数，默认 8]`。每次尝试：
+   - `check_2p1d.sh`：等 4 个 pod 就绪（容器 ready、没在删除、所在节点 Ready）→ 核对 EPP 端点（应为 32 = 4 个 pod × 8 rank）
+     → 冒烟 → PD logprob 检查（经 llm-d 与直连 D 对比 3K / 20K / 100K token 的 logprob，失败就不压测）
+     → 在 `dsv41-bench` pod 里启动 `llmd/llmd_agentx.sh`。
+   - aiperf：`--scenario inferencex-agentx-mvp`，数据集 `semianalysis_cc_traces_weka_062126`，`--concurrency 1024`，
+     `--benchmark-duration 3600`，`--cache-bust first_turn_prefix`，`--system-idle-gap-cap-seconds 10`，
+     `--trajectory-start-min/max-ratio 0.0/1.0`，`--random-seed 2026110501`，流式、`ignore_eos`、按服务端 token 计数。
+     开头 warmup 约 1,103 个冷请求（每条轨迹一个，约 2 亿 token），约 11 分钟，不计入结果；任一 warmup 请求失败整轮作废。
+   - 有效：aiperf rc 0、错误率 < 0.5%、请求数 > 3 万、压测期间 4 个 pod 都没有重建或重启；否则等 pod 恢复后重试。
+     每 30 s 抓一次 P / D 的 `/metrics`。
+3. **结果**：`/zzlfs/temu/results/bench-<名字>-<时间>.txt` 里的 `RESULT` 行（req/s、输出 tok/s、TTFT P50/P90、ITL、P/D 前缀命中、
+   D rank 负载）和 warmup 统计；明细在 `/zzlfs/temu/results/agentx-c1024-gke-2p1d-d16-llmd-<时间>/`
+   （`artifacts/profile_export_aiperf.json`、`aiperf.log`、`metrics/`）。
+
+### 换镜像（2026-12-02 的做法）
+
+1. 合并代码到 `cszhz/dsv41-1p1d`，在 TPU 机器上跑相关 kernel 测试（这次是 `tests/kernels/deepseek_v41/test_csa2_pipeline.py`，
+   单机要设 `TPU_PROCESS_BOUNDS=1,1,1 TPU_CHIPS_PER_PROCESS_BOUNDS=2,2,1 TPU_VISIBLE_DEVICES=0,1,2,3`）。
+2. `REPO=<本地仓库> BRANCH=cszhz/dsv41-1p1d bash ../build_image.sh`（Ubuntu 24.04、有 `.venv-epic` 的主机），
+   `docker tag` + `docker push` 到 `us-central1-docker.pkg.dev/tpu-launchpad-playground/zzl-images/dsv41-pd:<sha>`。
+3. 不要 `kubectl apply -f ds-2p2d.yaml`（会把 `ds2p2d-d` 拉回 2 副本）：
+   `kubectl set image sts/ds2p2d-p prefill=<镜像> p-shim=<镜像>`、`kubectl set image sts/ds2p2d-d16 decode=<镜像> d-shim=<镜像>`，
+   然后同时删 4 个 pod（D 的两台主机必须一起起）。pod 回到原节点，冷启动约 27 分钟（新代码要重新编译）。
+4. 把两个 yaml 里的镜像 tag 改成新的再提交。P 的编译缓存在 NFS `/zzlfs/temu/gke-dsv41-cache/2p2d-p`，旧镜像的缓存目录可以删
+   （`TPU_RAIDEN_ADVERTISE_HOST` 进了编译 hash，每个 P pod 换 IP 都会多一份）。
