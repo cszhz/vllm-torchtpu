@@ -227,3 +227,35 @@ EPLB：每轮由 `exp_d16.sh <名字> envs/<x>.env` 换 D 的 `d16_env.sh` 并�
    然后同时删 4 个 pod（D 的两台主机必须一起起）。pod 回到原节点，冷启动约 27 分钟（新代码要重新编译）。
 4. 把两个 yaml 里的镜像 tag 改成新的再提交。P 的编译缓存在 NFS `/zzlfs/temu/gke-dsv41-cache/2p2d-p`，旧镜像的缓存目录可以删
    （`TPU_RAIDEN_ADVERTISE_HOST` 进了编译 hash，每个 P pod 换 IP 都会多一份）。
+
+### 启动参数 vs 参考配置（2026-12-02，从运行中 pod 的 vllm 命令行和环境变量读出）
+
+参考配置是 CI serving benchmark 的单机 Prefill / Decode（`scripts/dsv41_bench/server_steps/sweep/`），不是 P/D 分离。
+
+| 项 | 参考 Prefill | 2P1D 的 P | 参考 Decode | 2P1D 的 D |
+|---|---|---|---|---|
+| 物理 v7x / 主机 | 4 / 1 | 4 / 1（× 2 个 P） | 8 / 2 | 8 / 2 |
+| TP / DP / EP | 1 / 8 / 8 | 1 / 8 / 8 | 1 / 16 / 16 | 1 / 16 / 16 |
+| 每 rank 最大请求数 | 16 | 16 | 48 | **64** |
+| Target 预编译行数 | 128、2048 | **128、256、2048** | 96、192、288、2048 | **16、48、96、144、192、288、384、2048** |
+| Engram | CPU offload | CPU offload | HBM first | **CPU offload**（`TPU_DEEPSEEK_V41_ENGRAM_HBM=off`） |
+| EPLB | prefill_only（动态） | **未开** | decode_only（动态） | **静态 AgentX 布局** `dsv41_flash_dp16_agentx_c1024` |
+
+两边相同：block 256、gpu-memory-utilization 0.85、FP8 KV + FP8 indexer、CED + fused_ep_w4a8、DSpark K=5、DVFS 7、chunk 2048；
+D 用 push kernel（同参考 decode）。2P1D 额外有：Raiden KV 传输（P `kv_producer` / D `kv_consumer`），D 开
+`TPU_DSPARK_SAMPLED_DRAFT=1`。
+
+差异来由：
+
+1. D 的 Engram 在 host：旧镜像 `4b0fb058d` 缺 KV block 对齐修复，`first` 时 Raiden 不接受 KV 池。`30911ae55` 合了上游，
+   修复可能已在，**未验证**。
+2. D 的 64 条 / 多档位：1P1D 时代 entrypoint 的默认值。AgentX 下 D 每个 rank 只有 7–12 个请求，小档位（16、48）用得上；
+   参考的 96 / 192 / 288 对应 CI 每 rank 48 条满载。
+3. D 的 EPLB：动态 EPLB 只在每个 rank ≥ 0.8 × max_num_seqs 时采样，D 的负载达不到（E1），改用 E2 离线解出的静态布局，
+   和放宽门槛的动态 EPLB 在误差内一样。
+4. P 未开 prefill_only EPLB、档位多 256：P 的启动没设 EPLB 环境变量，256 档是 1P1D 启动脚本默认值。**GKE 上没测过对比。**
+
+对齐参考的待测项（各跑一次 c1024，对比 `30911ae55` 的 19.42 req/s）：
+P 开 `TPU_MOE_EPLB_DYNAMIC=1 TPU_MOE_EPLB_MODE=prefill_only`、档位改 [128, 2048]；
+D 改 Engram `first`（同时验证 Raiden 接受 KV 池）、max-num-seqs 48、档位 [96, 192, 288, 2048]、动态 decode_only EPLB
+（按 E1，D 负载达不到采样门槛，动态 EPLB 大概率不触发）。
