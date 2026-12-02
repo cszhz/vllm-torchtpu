@@ -14,11 +14,12 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_ENGRAM_INT32_SLOT_WRITE: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_TILE_SCATTER: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_FUSED_PREP: bool = True
+    TPU_DEEPSEEK_V41_INDEXER_SCHEDULE: str = "identity"
     TPU_DEEPSEEK_V41_IMPL: str = "v2"
     TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD: bool = False
     TPU_DEEPSEEK_V41_ENGRAM_HBM: str = "auto"
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
-    TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
+    TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = None
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
     TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES: bool = True
     TPU_DEEPSEEK_V41_MHC_EARLY_PREP: bool = True
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
     REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
+    MOE_REQUANTIZE_SCALE_MODE: str = "four_over_six"
     TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: bool | None = None
     TPU_USE_RAIDEN_KV_CACHE_MANAGER: bool = False
     TPU_RAIDEN_QWEN35_ADMISSION: bool = False
@@ -94,7 +96,7 @@ if TYPE_CHECKING:
     TPU_MLA_MASKED_DENSE_MAX_KV_LEN: int | None = None
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
-    TPU_MOE_SKIP_PADDED_TOKENS: bool = False
+    TPU_MOE_SKIP_PADDED_TOKENS: bool = True
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     USE_MOE_FUSED_EP_KERNEL: bool = False
@@ -136,7 +138,7 @@ if TYPE_CHECKING:
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = False
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
-    TPU_PARALLEL_PRECOMPILE: bool = False
+    TPU_PARALLEL_PRECOMPILE: bool | None = None
     TPU_RECLAIM_COMPILE_MEMORY: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPARSE_MLA_DCP_FUSED_Q_GATHER: bool = True
@@ -457,6 +459,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Deprecated aliases, resolved by the DSV41 serving-policy verifier.
     # v1 was removed; the verifier rejects it with a clear message.
+    "TPU_DEEPSEEK_V41_INDEXER_SCHEDULE": env_with_choices(
+        "TPU_DEEPSEEK_V41_INDEXER_SCHEDULE", "identity", ["identity", "long_first"]
+    ),
     "TPU_DEEPSEEK_V41_IMPL": env_with_choices(
         "TPU_DEEPSEEK_V41_IMPL", "v2", ["v1", "v2"]
     ),
@@ -493,10 +498,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         case_sensitive=False,
     ),
     # Packed FP8 dense indexer scorer: fragments in flight between the QK
-    # matmul and the head reduction (unset: the tuned 10). Scheduling only:
-    # the head-sum split stays keyed to the tuned depth (bit-exact).
+    # matmul and the head reduction. The scorer chooses the default for its
+    # output mode and query shape. The head-sum arithmetic is independent.
     "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH": env_positive_int_or_none(
-        "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH", default=8
+        "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH"
     ),
     # CED decode: reuse the per-request SWA window-starts device tensor while
     # the replay starts are unchanged, instead of building and uploading it in
@@ -665,9 +670,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable the blockwise Pallas quantized matmul kernel for dense linears.
     "ENABLE_QUANTIZED_MATMUL_KERNEL": env_bool("ENABLE_QUANTIZED_MATMUL_KERNEL"),
     # Runtime block size for dense linear weight requantization.
-    "REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
-    if (block_size := os.getenv("REQUANTIZE_BLOCK_SIZE")) is not None
-    else None,
+    "REQUANTIZE_BLOCK_SIZE": lambda: (
+        int(block_size)
+        if (block_size := os.getenv("REQUANTIZE_BLOCK_SIZE")) is not None
+        else None
+    ),
     # Runtime dtype for dense linear weight requantization.
     "REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
         "REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn"
@@ -681,9 +688,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MOE_FUSED_EP_ENABLE_W4A8 use the kernel's smallest supported block.
     # Selecting MOE_FUSED_EP_KERNEL_IMPL=adaptive also does this automatically.
     # Other MoE paths retain their default, including explicit requantization.
-    "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
-    if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
-    else None,
+    "MOE_REQUANTIZE_BLOCK_SIZE": lambda: (
+        int(block_size)
+        if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
+        else None
+    ),
+    # Four Over Six chooses amax/4 or amax/6 by block reconstruction error.
+    "MOE_REQUANTIZE_SCALE_MODE": env_with_choices(
+        "MOE_REQUANTIZE_SCALE_MODE", "four_over_six", ["fp32", "four_over_six"]
+    ),
     # TPU unified block-pool cache layout. Tri-state: an explicit 0/1 always
     # wins; unset defers to
     # platforms.tpu_block_size_utils.unified_kv_layout_enabled, which selects
@@ -841,12 +854,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MLA_MASKED_DENSE_MAX_KV_LEN"
     ),
     # Most model length cap for TPU compile bucketing
-    "VLLM_TPU_MOST_MODEL_LEN": lambda: int(val)
-    if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None
-    else None,
+    "VLLM_TPU_MOST_MODEL_LEN": lambda: (
+        int(val) if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None else None
+    ),
     # Skip padded tokens from MoE, otherwise they will route like
-    # real tokens and activate experts whose output is thrown away.
-    "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
+    # real tokens and activate experts whose output is thrown away. On by
+    # default across every stage (encoder, decoder replay, decode, draft);
+    # TPU_MOE_SKIP_PADDED_TOKENS=0 bypasses all of them at runtime, no rebuild.
+    "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS", True),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is
@@ -1063,8 +1078,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fraction above the time of a full prefix-free step that a step may
     # take before its chunks are shortened.
     "TPU_PP_CHUNK_SLACK": lambda: float(os.getenv("TPU_PP_CHUNK_SLACK", "0.1")),
-    # Enable pre-compile rotation to speed up the startup time.
-    "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
+    # Auto shares compatible DSv4.1 buckets; explicit True retains local
+    # rotation for other models. False leaves vLLM scheduling unchanged.
+    "TPU_PARALLEL_PRECOMPILE": env_optional_bool("TPU_PARALLEL_PRECOMPILE"),
     # Trade compile-boundary cleanup time for lower resident host memory.
     "TPU_RECLAIM_COMPILE_MEMORY": env_bool("TPU_RECLAIM_COMPILE_MEMORY", default=False),
     # Token-axis chunk size for the GLM-5.2 / DSv4 StreamIndex top-k kernel.
@@ -1085,16 +1101,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 = the arithmetic device-order layout (the one every disaggregated
     # Raiden pair was verified with before #587; also the only option on a
     # torch_tpu older than 2026-08-13, which lacks the API).
-    "TPU_PCP_TOPOLOGY_AWARE_MESH": lambda: os.getenv("TPU_PCP_TOPOLOGY_AWARE_MESH", "1")
-    .strip()
-    .lower()
-    not in ("0", "false", "off", "no"),
+    "TPU_PCP_TOPOLOGY_AWARE_MESH": lambda: (
+        os.getenv("TPU_PCP_TOPOLOGY_AWARE_MESH", "1").strip().lower()
+        not in ("0", "false", "off", "no")
+    ),
     # Pipelined double-buffered DMA staging in ragged_kv_cache_update and fused
     # query DMA layout in RPA v3.
-    "USE_RPA_PIPELINED_DMA_STAGING": lambda: env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
-    or env_bool("USE_PIPELINED_DMA_STAGING")(),
-    "USE_PIPELINED_DMA_STAGING": lambda: env_bool("USE_PIPELINED_DMA_STAGING")()
-    or env_bool("USE_RPA_PIPELINED_DMA_STAGING")(),
+    "USE_RPA_PIPELINED_DMA_STAGING": lambda: (
+        env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
+        or env_bool("USE_PIPELINED_DMA_STAGING")()
+    ),
+    "USE_PIPELINED_DMA_STAGING": lambda: (
+        env_bool("USE_PIPELINED_DMA_STAGING")()
+        or env_bool("USE_RPA_PIPELINED_DMA_STAGING")()
+    ),
     # Enables the block-major KV cache layout for Raiden offloading. Bundles all
     # attention layer fragments into a single contiguous array in HBM, collapsing
     # per-block transfers from F independent DMAs into a single hardware DMA.

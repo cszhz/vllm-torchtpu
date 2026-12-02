@@ -1557,3 +1557,57 @@ def test_runner_refuses_a_shared_expert_the_op_was_not_built_for():
         VllmMoERunner._apply_quant_method(
             runner, hidden, torch.zeros(2, 3), hidden.clone()
         )
+
+
+def test_op_sees_padded_rows_routed_nowhere_and_real_rows_unchanged():
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    seen = []
+    owner = SimpleNamespace()
+
+    def op(*args):
+        seen.append(args)
+        return args[0]
+
+    setattr(owner, bridge.FUSED_MOE_EP_OP_ATTR, op)
+    hidden = torch.zeros(4, 8)
+    weights = torch.empty(0)
+    scales = torch.ones(1, 1)
+    logits = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    state = token_padding.TokenPaddingState(
+        local_padding_mask=torch.zeros(4, dtype=torch.bool)
+    )
+    token_padding.set_padding_state(state)
+    try:
+        state.update(2, 4)
+        bridge.fused_moe_ep(owner, hidden, weights, weights, scales, scales, logits)
+    finally:
+        token_padding.set_padding_state(None)
+    routed = seen[0][5]
+    assert torch.equal(routed[:2], logits[:2])
+    assert torch.isneginf(routed[2:]).all()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("valid_rows", [0, 2, 4])
+def test_fused_ep_padding_uses_stage_bounds_and_obeys_the_global_switch(
+    monkeypatch, enabled, valid_rows
+):
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    token_padding.set_padding_state(None)
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, valid_rows, valid_rows], dtype=torch.int32),
+        input_positions=torch.zeros(4, dtype=torch.int32),
+    )
+    context = SimpleNamespace(additional_kwargs={}, attn_metadata={"layer": metadata})
+    monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", enabled)
+    monkeypatch.setattr(token_padding, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(token_padding, "get_forward_context", lambda: context)
+    logits = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    routed = bridge._route_padded_rows_nowhere(logits)
+    if enabled:
+        assert torch.equal(routed[:valid_rows], logits[:valid_rows])
+        assert torch.isneginf(routed[valid_rows:]).all()
+    else:
+        assert routed is logits

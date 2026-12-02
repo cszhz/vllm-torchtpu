@@ -128,6 +128,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
+from vllm_torchtpu.runner import dsv41_indexer_schedule
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
@@ -937,6 +938,13 @@ class TPUModelRunner(GPUModelRunner):
             min_req_size=MIN_NUM_SEQS, max_req_size=self.max_num_reqs
         )
         self._init_num_reqs_caps()
+        self._indexer_schedule = (
+            dsv41_indexer_schedule.long_first_swaps
+            if self._is_deepseek_v41
+            and envs.TPU_DEEPSEEK_V41_IMPL == "v2"
+            and envs.TPU_DEEPSEEK_V41_INDEXER_SCHEDULE == "long_first"
+            else None
+        )
 
         self.sample_from_logits_func = self.sample_from_logits
 
@@ -1499,6 +1507,31 @@ class TPUModelRunner(GPUModelRunner):
                 )
 
         self.num_xla_graphs += new_compiled_graphs
+
+    def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
+        super()._may_reorder_batch(scheduler_output)
+        # vLLM refreshes sampling metadata immediately after this hook.
+        if self._indexer_schedule is None:
+            return
+        batch = self.input_batch
+        num_reqs = batch.num_reqs
+        drafts = scheduler_output.scheduled_spec_decode_tokens
+        if num_reqs < 2 or len(drafts) < num_reqs:
+            return
+        from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
+            PACKED_FP8_MQA_CONFIG,
+        )
+
+        width = PACKED_FP8_MQA_CONFIG.query_tile
+        scheduled = scheduler_output.num_scheduled_tokens
+        if any(
+            req not in drafts or scheduled[req] != width
+            for req in batch.req_ids[:num_reqs]
+        ):
+            return
+        lengths = [int(n) + width for n in batch.num_computed_tokens_cpu[:num_reqs]]
+        for dst, src in self._indexer_schedule(lengths):
+            batch.swap_states(dst, src)
 
     def _reorder_batch_for_rpa(
         self, scheduler_output: "SchedulerOutput"
@@ -5378,22 +5411,33 @@ class TPUModelRunner(GPUModelRunner):
         # Ensure attention custom ops exist before any compile/inference path,
         self._initialize_pallas_kernels()
 
-        from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
-            VllmCompressedTensorsW4ANMxfp4MoEMethod,
-        )
+        self._init_token_padding_state()
 
-        uses_mxfp4_moe = any(
-            isinstance(
-                getattr(module, "quant_method", None),
-                VllmCompressedTensorsW4ANMxfp4MoEMethod,
-            )
+    def _init_token_padding_state(self) -> None:
+        """Allocate the runner-side mask only for MoE layers that read it.
+
+        A fused EP layer derives its mask in-graph from the stage's attention
+        metadata, so allocating the persistent buffer for it only buys the
+        per-step host allocation and H2D copy of `TokenPaddingState.update`.
+        Layers on the legacy routing path still need the buffer.
+        """
+        from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase
+
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+
+        uses_runner_mask = any(
+            isinstance(getattr(module, "quant_method", None), FusedMoEMethodBase)
+            and not fused_moe_ep_supported(getattr(module, "quant_method", None))
             for module in self.model.modules()
         )
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
+        if envs.TPU_MOE_SKIP_PADDED_TOKENS and uses_runner_mask:
             self._token_padding_state = token_padding.TokenPaddingState.create(
                 self.max_num_tokens, self.device
             )
             token_padding.set_padding_state(self._token_padding_state)
+        else:
+            self._token_padding_state = None
+            token_padding.set_padding_state(None)
 
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()
@@ -6549,7 +6593,10 @@ class TPUModelRunner(GPUModelRunner):
         if self.enforce_eager:
             return
         with self.maybe_setup_dummy_loras(self.lora_config):
-            with self._precompile_timed("model backbone"):
+            with (
+                self._precompile_timed("model backbone"),
+                set_current_vllm_config(self.vllm_config),
+            ):
                 self._precompile_backbone()
 
             self._precompile_sampling_subgraphs()
@@ -6682,36 +6729,62 @@ class TPUModelRunner(GPUModelRunner):
         serve gets a trace of its own and hands its executable back, leaving
         one executable per bucket either way (see
         vllm_torchtpu.compilation.shape_variants).
+
+        With eligible local peers the ladder first only traces: every
+        bucket group is traced back to back with its compiles deferred, then
+        all buckets of all traces compile in one pass (spread over the host's
+        ranks under peer replay), and a second pass runs each bucket.
         """
+        trace_first = shape_variants.peer_compile_slot() is not None
         with shape_variants.warmup() as buckets:
-            for num_tokens in self.num_tokens_paddings:
-                logger.info("  -- num_tokens: %d", num_tokens)
-                if buckets.needs_retrace(num_tokens):
-                    shape_variants.retrace(self.model, self.vllm_config)
-                self._dummy_run(
-                    num_tokens,
-                    self.num_reqs_max_model_len,
-                    self.max_num_blocks_per_req,
-                    use_max_model_len=True,
-                )
-                if self.most_model_len is not None:
-                    assert self.num_reqs_most_model_len is not None
-                    assert self.num_blocks_per_most_len_req is not None
-                    self._dummy_run(
-                        num_tokens,
-                        self.num_reqs_most_model_len,
-                        self.num_blocks_per_most_len_req,
-                        use_max_model_len=False,
+            with (
+                shape_variants.trace_only() if trace_first else contextlib.nullcontext()
+            ) as deferred:
+                for num_tokens in self.num_tokens_paddings:
+                    logger.info("  -- num_tokens: %d", num_tokens)
+                    if buckets.needs_retrace(num_tokens):
+                        shape_variants.retrace(self.model, self.vllm_config)
+                    self._backbone_dummy_runs(num_tokens)
+                if buckets.refused:
+                    # A refusal that no trace picked up leaves a raising
+                    # closure in the live graph, which would surface as a
+                    # failed request. Fail the start instead, where it can be
+                    # read.
+                    raise shape_variants.ShapeSpecializationError(
+                        "warmup left token buckets uncompiled: "
+                        f"{sorted(buckets.refused)}"
                     )
-            if buckets.refused:
-                # A refusal that no trace picked up leaves a raising closure in
-                # the live graph, which would surface as a failed request. Fail
-                # the start instead, where it can be read.
-                raise shape_variants.ShapeSpecializationError(
-                    f"warmup left token buckets uncompiled: {sorted(buckets.refused)}"
+            if deferred is not None:
+                started = time.perf_counter()
+                deferred.compile()
+                logger.info(
+                    "Deferred precompile of %d traces took %.1f s",
+                    buckets.traces + 1,
+                    time.perf_counter() - started,
                 )
+        if trace_first:
+            for num_tokens in self.num_tokens_paddings:
+                self._backbone_dummy_runs(num_tokens)
         if self._pp_wave is not None:
             self._warmup_handoff_forwards()
+
+    def _backbone_dummy_runs(self, num_tokens: int) -> None:
+        """One warmup forward of the backbone per context bucket."""
+        self._dummy_run(
+            num_tokens,
+            self.num_reqs_max_model_len,
+            self.max_num_blocks_per_req,
+            use_max_model_len=True,
+        )
+        if self.most_model_len is not None:
+            assert self.num_reqs_most_model_len is not None
+            assert self.num_blocks_per_most_len_req is not None
+            self._dummy_run(
+                num_tokens,
+                self.num_reqs_most_model_len,
+                self.num_blocks_per_most_len_req,
+                use_max_model_len=False,
+            )
 
     def _warmup_handoff_forwards(self) -> None:
         """Run every token bucket once through the pipeline hand-off.

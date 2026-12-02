@@ -12,7 +12,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PackedFP8Layout,
     quantize_index_rows,
 )
-from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
+from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits_v2 import (
     fp8_paged_mqa_logits,
 )
 
@@ -158,3 +158,75 @@ def test_paged_mqa_logits_matches_vllm_reference(batch_size, next_n, page_size):
     np.testing.assert_array_equal(np.isneginf(logits), ~visible)
     diff = _calc_diff(np.where(visible, logits, 0), np.where(visible, ref, 0))
     assert diff < 1e-3, f"{diff=}"
+
+
+@pytest.mark.parametrize("weight_sign", [1, -1])
+@pytest.mark.parametrize(
+    "page_size,max_model_len", [(256, 98816), (256, 262144), (128, 262144)]
+)
+def test_block_maxima_match_scores(weight_sign, page_size, max_model_len):
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 scoring requires TPU")
+    rng = np.random.default_rng(7)
+    block = 8
+    # At width 262144 the K tile is 65536. Request 0 splits in tile 1
+    # while prefetching another full tile from request 1. Request 2 splits
+    # while prefetching the short tile from request 4 (two tiles ahead).
+    # Request 5 has the same split shape but a hole before its clean window.
+    # Width 98816 also checks the generic scorer with the same ragged batch.
+    counts = np.array([6, 6, 6, 6, 4, 6])
+    split_base = 49152 + 700
+    bases = np.array([98300, max_model_len // 2 + 3, split_base, 1000, 0, split_base])
+    lengths = np.concatenate([b + 5 * np.arange(c) for b, c in zip(bases, counts)])
+    per_request = max_model_len // page_size
+    layout = PackedFP8Layout(per_request + 1, page_size=page_size)
+    table = np.stack([rng.permutation(per_request) for _ in counts])
+    table[1, per_request // 2 - 1] = -1
+    table[5, 32] = -1
+    # Reserve a private page for request 2. Its tail spans three 256-key
+    # fragments, so an unmasked NaN in the last can poison a visible partner.
+    last = bases[2] + 5 * (counts[2] - 1)
+    page = per_request
+    table[2, last // page_size] = page
+    keys = jnp.asarray(rng.normal(size=(layout.pages * page_size, 128)), jnp.bfloat16)
+    pool, _ = _pack(keys, layout)
+    key_fields = pool.reshape(layout.pages, PAGE_ROWS, page_size)[page, :-1]
+    key_fields[:, last % page_size :] = 0x7F7F7F7F
+    tokens = len(lengths)
+    q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
+    # Negative weights give negative and signed-zero scores.
+    weights = jnp.asarray(
+        weight_sign * rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32
+    )
+
+    def run(block_maxima, *, visible_only):
+        return fp8_paged_mqa_logits(
+            q,
+            jnp.asarray(pool),
+            weights,
+            jnp.asarray(lengths, jnp.int32),
+            jnp.asarray(table, jnp.int32),
+            query_start_loc=jnp.asarray(
+                np.concatenate(([0], np.cumsum(counts))), jnp.int32
+            ),
+            max_model_len=max_model_len,
+            q_scale=jnp.ones_like(weights),
+            query_size=6,
+            cache_layout=layout,
+            block_maxima=block_maxima,
+            visible_only=visible_only,
+        )
+
+    plain = np.asarray(run(0, visible_only=False))
+    trimmed = np.asarray(run(0, visible_only=True))
+    scores, maxima = (np.asarray(x) for x in run(block, visible_only=True))
+    assert maxima.shape == (tokens, max_model_len // block)
+    for row, length in enumerate(lengths):
+        np.testing.assert_array_equal(trimmed[row, :length], plain[row, :length])
+        blocks = -(-length // block)
+        # Scores are unchanged; maxima cover every block a reader may load.
+        np.testing.assert_array_equal(
+            scores[row, : blocks * block], plain[row, : blocks * block]
+        )
+        expected = scores[row, : blocks * block].reshape(blocks, block).max(-1)
+        np.testing.assert_array_equal(maxima[row, :blocks], expected)
