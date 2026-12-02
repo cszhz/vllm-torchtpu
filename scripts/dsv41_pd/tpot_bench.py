@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """1P1D 的 TPOT（ms），格式 CLI / Server，只统计 batch 拼满的窗口。
 
-    /zzlfs/temu/.venv/bin/python -I tpot_bench.py --caches 1024 16384 --bss 1 16 --out /zzlfs/temu/results/tpot.jsonl
+    /zzlfs/temu/.venv-epic/bin/python -I tpot_bench.py --caches 1024 16384 --bss 1 16 --out /zzlfs/temu/results/tpot.jsonl
 
 每个 cache 长度一组：所有请求共享同一个长度为 cache 的前缀（radix/前缀缓存命中），后面各接 --suffix 个不同 token，
 再生成 --out-len 个 token（ignore_eos, temperature 0）。每组先在 8 个 DP rank 上各发一条预热请求，把前缀灌进

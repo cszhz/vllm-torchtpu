@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """D 端单请求耗时分解：发 N 轮 cached+new 请求（每轮先预热前缀），取 D（:8200）vLLM 指标的差值。
-    /zzlfs/temu/.venv/bin/python -I d_breakdown.py --cached 524288 --new 32768 --rounds 2
+    /zzlfs/temu/.venv-epic/bin/python -I d_breakdown.py --cached 524288 --new 32768 --rounds 2
 输出每轮：D 的 time_to_first_token / queue（含等远端 KV）/ prefill（被调度到首 token）/ inference，以及 proxy 侧总 TTFT。"""
 import argparse, json, re, sys, time, urllib.request
 sys.path.insert(0, "/zzlfs/temu/scripts")

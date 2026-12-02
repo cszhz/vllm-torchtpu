@@ -4,7 +4,7 @@
   pd       经 proxy 走 1P1D，D 没有本地命中（整段从 P 拉）
   pd_hit   先经 proxy 发 base 让 D 缓存前缀，再发 base+suffix（D 命中前缀，只拉命中之后的部分）
 注意：P 对 base+suffix 也会命中自己的前缀缓存并回放，所以 pd_hit 天然带着 P 端回放的近似。
-    /zzlfs/temu/.venv/bin/python -I pd_logprob_check.py --tokens 3000 20000
+    /zzlfs/temu/.venv-epic/bin/python -I pd_logprob_check.py --tokens 3000 20000
 """
 import argparse, glob, json, math, urllib.request
 

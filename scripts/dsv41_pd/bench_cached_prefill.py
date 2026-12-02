@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """1P1D「cached + prefill」延迟测试：P 节点处理时间（Prefill）和端到端 TTFT。
 
-    /zzlfs/temu/.venv/bin/python bench_cached_prefill.py --cached 1024 --new 1024 --conc 1 --repeats 5
-    /zzlfs/temu/.venv/bin/python bench_cached_prefill.py --cached 1024 --new 1024 --conc 4 --pin distinct
+    /zzlfs/temu/.venv-epic/bin/python bench_cached_prefill.py --cached 1024 --new 1024 --conc 1 --repeats 5
+    /zzlfs/temu/.venv-epic/bin/python bench_cached_prefill.py --cached 1024 --new 1024 --conc 4 --pin distinct
 
 口径（和客户表格对齐）：
   Prefill = P 节点对这条请求的计算时间，取 prefill 服务 vllm:request_prefill_time_seconds

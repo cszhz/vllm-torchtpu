@@ -4,7 +4,7 @@
 #   ONLY="1024:1024 8192:4096" bash run_table.sh      # 只跑部分场景
 # k = 1024 token；客户的 168k 按 172032。长场景（总长 >= 200k）轮数少一些。
 set -uo pipefail
-PY=/zzlfs/temu/.venv/bin/python
+PY=/zzlfs/temu/.venv-epic/bin/python
 BENCH=/zzlfs/temu/scripts/bench_cached_prefill.py
 OUT=${OUT:-/zzlfs/temu/results/table-$(date +%m%d-%H%M).jsonl}
 PIN=${PIN:-distinct}

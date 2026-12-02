@@ -5,7 +5,7 @@ set -uo pipefail
 K=1024
 OUT=/zzlfs/temu/results/quick-${TAG:-run}-$(date +%m%d-%H%M).jsonl
 LOG=${OUT%.jsonl}.log
-B="/zzlfs/temu/.venv/bin/python -I /zzlfs/temu/scripts/bench_cached_prefill.py --pin distinct --out $OUT"
+B="/zzlfs/temu/.venv-epic/bin/python -I /zzlfs/temu/scripts/bench_cached_prefill.py --pin distinct --out $OUT"
 {
   $B --cached $K --new $K --conc 1 --repeats 5
   $B --cached $K --new $K --conc 4 --repeats 5
